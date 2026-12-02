@@ -850,13 +850,81 @@ describe('auto-funded fields', () => {
         expect(groc.value).toBe(561); // self-linked food excluded from the net
     });
 
-    it('rollover contributes the derived value to next month\'s balance', () => {
+    it('rollover seeds next month\'s balance with the NEXT month\'s own rate', () => {
         const groc = E.findField(month, 'f-groc');
         groc.auto = rule;
-        // avail 500, linked spent 120 → remain 380; contribution 561 → 941
+        // June remain: avail 500 − linked spent 120 = 380. July's sources are
+        // what carries: f-pay 2000 + rent −800 (f-side and f-food are
+        // unpinned) → July's own rate 33% of 1200 = 396. June's higher rate
+        // (561) belongs to June's balance, NOT July's.
         const next = E.rollover(month, settings);
-        expect(E.findField(next, 'f-groc').avail).toBe(941);
+        expect(E.findField(next, 'f-groc').avail).toBe(380 + 396);
+        expect(E.findField(next, 'f-groc').value).toBe(396); // materialized
         expect(E.findField(next, 'f-groc').auto).toEqual(rule); // rule carries forward
+    });
+
+    it('the closing month\'s rate is never double-counted (empty next month)', () => {
+        const groc = E.findField(month, 'f-groc');
+        groc.auto = rule;
+        // nothing carries into July: its rate derives to 0, so its balance
+        // is EXACTLY June's remainder - June's 561 must not ride along as a
+        // phantom deposit that July's real income would later stack onto
+        E.findField(month, 'f-pay').pinned = false;
+        E.findField(month, 'f-rent').pinned = false;
+        const next = E.rollover(month, settings);
+        expect(E.findField(next, 'f-groc').avail).toBe(380);
+        expect(E.findField(next, 'f-groc').value).toBe(0);
+    });
+
+    it('rollover output already satisfies recomputeForward (no further changes)', () => {
+        const groc = E.findField(month, 'f-groc');
+        groc.auto = rule;
+        E.applyAutoValues(month);
+        month.status = 'closed';
+        const next = E.rollover(month, settings);
+        const db = {
+            meta: { schemaVersion: 1, rev: 0 },
+            settings,
+            months: { '2026-06': month, '2026-07': next },
+            savingsHistory: { '2026-06': 1000, '2026-07': next.startingSavings },
+        };
+        const { changes } = E.recomputeForward(db, '2026-06');
+        expect(changes).toEqual([]);
+    });
+
+    it('an auto rule on a capped goal still respects the target', () => {
+        const garb = E.findField(month, 'f-garb');
+        garb.auto = rule; // would derive 561/mo - far over the 150 target
+        const next = E.rollover(month, settings);
+        // base 100 carries, headroom 50 caps the incoming deposit
+        expect(E.findField(next, 'f-garb').avail).toBe(150);
+    });
+
+    it('reconcileAvail folds carry-over restores into the new month\'s rate', () => {
+        const groc = E.findField(month, 'f-groc');
+        groc.auto = rule;
+        // June closes without the side gig (never arrived): extract zeroes it
+        const carried = E.carryOverExtract(month, ['f-side']);
+        E.applyAutoValues(month);
+        month.status = 'closed';
+        const next = E.rollover(month, settings);
+        E.carryOverRestore(next, carried); // the 500 re-materializes in July
+        const changes = E.reconcileAvail(month, next, settings);
+        // July's rate now includes the restored 500: 33% of (2000+500−800)
+        expect(E.findField(next, 'f-groc').avail).toBe(380 + Math.round(1700 * 0.33));
+        expect(changes).toHaveLength(1);
+    });
+
+    it('reconcileAvail heals a drifted balance and reports the move', () => {
+        const groc = E.findField(month, 'f-groc');
+        groc.auto = rule;
+        E.applyAutoValues(month);
+        month.status = 'closed';
+        const next = E.rollover(month, settings);
+        E.findField(next, 'f-groc').avail += 999; // simulated lost-delta drift
+        const changes = E.reconcileAvail(month, next, settings);
+        expect(changes).toEqual([{ id: 'f-groc', label: 'Grocery', from: 776 + 999, to: 776 }]);
+        expect(E.findField(next, 'f-groc').avail).toBe(776);
     });
 
     it('recomputeForward re-derives auto values before chaining', () => {

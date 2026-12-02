@@ -479,8 +479,11 @@ describe('homeMonthKey + month-scoped pendingCount', () => {
         expect(home('b')).toBe('2026-09');
         expect(home('c')).toBe('2026-09'); // older than the books → earliest
         expect(home('d')).toBe('2026-10'); // post-dated → latest
-        // no parseable date → the month it was imported (added is "now")
-        expect(home('e')).toBe(new Date().toISOString().slice(0, 7));
+        // no parseable date → the month it was imported (added is "now"),
+        // clamped to the books like any other date - the fixture's months
+        // are fixed, so once the real clock passes 2026-10 this clamps
+        const nowKey = new Date().toISOString().slice(0, 7);
+        expect(home('e')).toBe(nowKey > '2026-10' ? '2026-10' : nowKey);
     });
 
     it('pendingCount scopes by home month when a key is given', () => {

@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { openDb } from '../src/main/db-open.js';
 import { createCore } from '../src/main/api-core.js';
+import { listBackups, backupPath } from '../src/main/backup.js';
 import '../src/shared/engine.js';
 
 const E = globalThis.FinEngine;
@@ -120,6 +121,108 @@ describe('api-core saveMonth', () => {
         ctx.db.data.meta.rev = 3;
         await expect(core.saveMonth({ key: '2026-06', month: monthClone(), expectedRev: 0 }))
             .rejects.toThrow(/stale/);
+    });
+});
+
+// ------------------------------------------- envelope balance invariant
+// avail = (prev avail − prev effective spent) + this month's OWN deposit
+
+describe('api-core balance reconciliation', () => {
+    // give the seed db a May → June chain with one auto-funded envelope
+    // (50% of income): May closed holding 1000, June's own rate is 1000
+    const envGroup = (avail, value) => ({
+        groupId: 'g-env', title: 'Budgets', kind: 'envelope',
+        fields: [{
+            id: 'f-tax', label: 'Tax', value, avail, spent: 0,
+            pinned: true, accounted: false, tags: [],
+            auto: { pct: 50, groups: ['g-inc'] },
+        }],
+    });
+
+    beforeEach(async () => {
+        ctx.db.data.settings.groups.push({ id: 'g-env', title: 'Budgets', kind: 'envelope', order: 2 });
+        const may = seedMonth();
+        may.key = '2026-05';
+        may.status = 'closed';
+        may.groups.push(envGroup(1000, 1000));
+        ctx.db.data.months['2026-05'] = may;
+        ctx.db.data.months['2026-06'].groups.push(envGroup(2000, 1000));
+        ctx.db.data.savingsHistory['2026-05'] = 1000;
+        await ctx.db.write();
+    });
+
+    it('fast-path save heals a drifted balance and reports it', async () => {
+        const mine = monthClone();
+        E.findField(mine, 'f-tax').avail = 2999; // phantom carried deposit / lost deltas
+        const res = await core.saveMonth({ key: '2026-06', month: mine, base: monthClone(), expectedRev: 0 });
+        // May remain 1000 + June's own rate 1000 (50% of 2000)
+        expect(res.healed).toEqual([{ id: 'f-tax', label: 'Tax', from: 2999, to: 2000 }]);
+        expect(E.findField(ctx.db.data.months['2026-06'], 'f-tax').avail).toBe(2000);
+    });
+
+    it('fast-path save leaves a correct balance alone', async () => {
+        const res = await core.saveMonth({ key: '2026-06', month: monthClone(), base: monthClone(), expectedRev: 0 });
+        expect(res.healed).toEqual([]);
+    });
+
+    it('closeMonth: the new month\'s balance is the remainder plus ITS own rate', async () => {
+        const mine = monthClone();
+        E.findField(mine, 'f-pay').pinned = false; // paycheck does not carry
+        const res = await core.closeMonth({ key: '2026-06', month: mine, expectedRev: 0, carryOver: [] });
+        const july = ctx.db.data.months[res.nextKey];
+        // July has no income → its rate is 0: June's 1000 must not ride along
+        expect(E.findField(july, 'f-tax').avail).toBe(2000);
+        expect(E.findField(july, 'f-tax').value).toBe(0);
+    });
+
+    it('closeMonth: carry-over income funds the NEW month\'s rate, not the closed one', async () => {
+        const mine = monthClone();
+        E.findField(mine, 'f-pay').pinned = false;
+        const res = await core.closeMonth({ key: '2026-06', month: mine, expectedRev: 0, carryOver: ['f-pay'] });
+        // June closes without the paycheck (never arrived): its rate is 0,
+        // so its own avail re-chains to May remain (1000) + 0 - and July's
+        // restored 2000 income funds JULY: 1000 remain + 50% of 2000
+        const june = ctx.db.data.months['2026-06'];
+        const july = ctx.db.data.months[res.nextKey];
+        expect(E.findField(june, 'f-tax').value).toBe(0);
+        expect(E.findField(june, 'f-tax').avail).toBe(1000); // phantom deposit backed out
+        expect(E.findField(july, 'f-tax').avail).toBe(1000 + 1000);
+        expect(E.findField(july, 'f-tax').value).toBe(1000);
+    });
+});
+
+describe('api-core pre-update backup', () => {
+    const preUpdate = () => listBackups(dbPath).filter((b) => b.name.includes('pre-update'));
+
+    it('the first write after a version change backs up the pre-save state, once', async () => {
+        ctx.version = '9.9.9';
+        core = createCore(ctx);
+        expect(preUpdate()).toHaveLength(0);
+
+        const mine = monthClone();
+        field(mine, 'f-pay').value = 2100;
+        await core.saveMonth({ key: '2026-06', month: mine, base: monthClone(), expectedRev: 0 });
+
+        // exactly one backup, holding the file as the OLD version left it
+        const backups = preUpdate();
+        expect(backups).toHaveLength(1);
+        const saved = JSON.parse(fs.readFileSync(backupPath(dbPath, backups[0].name), 'utf8'));
+        expect(field(saved.months['2026-06'], 'f-pay').value).toBe(2000);
+        expect(ctx.db.data.meta.savedByVersion).toBe('9.9.9');
+
+        // later writes on the same version: no further backups
+        await core.saveMonth({ key: '2026-06', month: monthClone(), base: monthClone(), expectedRev: 1 });
+        expect(preUpdate()).toHaveLength(1);
+    });
+
+    it('a db that predates savedByVersion is backed up on its next write', async () => {
+        // ctx.version is unset here (dev) - the field is still stamped so
+        // the backup happens once, not on every write
+        await core.saveMonth({ key: '2026-06', month: monthClone(), base: monthClone(), expectedRev: 0 });
+        expect(preUpdate()).toHaveLength(1);
+        expect(ctx.db.data.meta.savedByVersion).toBe('');
+        await core.saveMonth({ key: '2026-06', month: monthClone(), base: monthClone(), expectedRev: 1 });
+        expect(preUpdate()).toHaveLength(1);
     });
 });
 

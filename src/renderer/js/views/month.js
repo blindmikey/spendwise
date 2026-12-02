@@ -767,9 +767,19 @@ function monthView () {
                 } else {
                     this.db.meta.rev = res.rev;
                     this.db.savingsHistory[this.key] = FinEngine.num(this.month.startingSavings);
+                    // the server enforces the envelope balance invariant
+                    // (prev remainder + this month's own deposit) on every
+                    // save - adopt anything it healed so screen matches disk
+                    const healed = res.healed || [];
+                    for (const h of healed) {
+                        const f = FinEngine.findField(this.month, h.id);
+                        if (f) f.avail = h.to;
+                    }
                     this.snapshot();
                     this.refreshRateCache();
-                    showToast('Month saved', 'success');
+                    showToast(healed.length
+                        ? `Month saved - ${healed.length} envelope balance${healed.length === 1 ? '' : 's'} reconciled`
+                        : 'Month saved', 'success');
                 }
             } catch (e) {
                 showToast(e.message, 'error', 7000);

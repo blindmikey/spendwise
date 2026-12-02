@@ -351,6 +351,58 @@
         return [...(settings.groups || [])].sort((a, b) => num(a.order) - num(b.order));
     }
 
+    /**
+     * Enforce the one balance invariant for every envelope field that carried
+     * over from the previous month:
+     *
+     *   avail = (prev avail − prev effective spent) + THIS month's own deposit
+     *
+     * A month's balance starts at the previous month's closing remainder and
+     * grows only by what this month itself adds - nothing more. The deposit
+     * is the month's OWN: the live auto rate (derived from this month's
+     * income/expense rows), the capped goal top-up, the scheduled deposit, or
+     * the stored allotment for manual fields. The closing month's auto rate
+     * is never a valid stand-in - baking it in (what rollover() used to do)
+     * left it double-counted once the new month's real rate accrued on top.
+     *
+     * This is recomputeForward's chain rule for a single (prev, next) pair,
+     * and it is idempotent: safe to run at rollover, again after carry-over
+     * restores, and on every save - where it also heals drift from live-edit
+     * deltas lost in the UI. Fields born this month are skipped (avail is
+     * user-entered). Returns [{id, label, from, to}] for every avail moved.
+     */
+    function reconcileAvail (prev, next, settings) {
+        const changes = [];
+        for (const g of next.groups) {
+            if (!isEnvelopeKind(g.kind)) continue;
+            for (const f of g.fields) {
+                const pf = findField(prev, f.id);
+                if (!pf) continue; // born this month - avail is user-entered
+                const pg = groupOfField(prev, f.id);
+                if (!pg || !isEnvelopeKind(pg.kind)) continue;
+                const strict = g.kind === KIND.ENVELOPE && strictFor(settings, g.groupId);
+                const prevEff = effectiveSpent(prev, pf);
+                let incoming = fieldValue(next, f);
+                if (hasAuto(f)) f.value = incoming; // what applyAutoValues materializes
+                if (g.kind === KIND.GOAL && num(f.target) > 0) {
+                    const base = Math.max(0, num(pf.avail) - prevEff);
+                    if (f.dueKey) {
+                        incoming = scheduledAmount(next.key, f, base);
+                        f.value = incoming; // scheduled deposit follows the chain
+                    } else {
+                        incoming = Math.min(incoming, Math.max(0, num(f.target) - base));
+                    }
+                }
+                const newAvail = rolloverAvail(pf, prevEff, strict, incoming);
+                if (num(f.avail) !== newAvail) {
+                    changes.push({ id: f.id, label: f.label, from: num(f.avail), to: newAvail });
+                    f.avail = newAvail;
+                }
+            }
+        }
+        return changes;
+    }
+
     /** Build the next month from a closing month + current settings. */
     function rollover (month, settings) {
         const next = {
@@ -407,6 +459,9 @@
         for (const f of allFields(next)) {
             if (f.budgetId && !ids.has(f.budgetId)) f.budgetId = null;
         }
+        // auto-funded balances: replace the closing month's rate (used as a
+        // seed above) with the new month's OWN derived rate
+        reconcileAvail(month, next, settings);
         return next;
     }
 
@@ -833,7 +888,7 @@
         linkedDraw, linkedSpent, linkedDeposit, linkedIncome, effectiveSpent, overage,
         hasAuto, autoSourcesNet, fieldValue, applyAutoValues, contribution,
         groupTotal, monthNet, savings, unspentBudgets, savingsWithBudgets, goalProgress,
-        strictFor, rolloverAvail, newField, sortedDefs, rollover,
+        strictFor, rolloverAvail, newField, sortedDefs, rollover, reconcileAvail,
         carryOverExtract, carryOverRestore,
         materializeMonth, syncMonthWithSettings, returnableBalance, emptyEnvelope,
         applyTagsAcrossMonths, mergeMonth, recomputeForward,

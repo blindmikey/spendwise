@@ -37,6 +37,15 @@ export function createCore (ctx) {
     };
 
     async function persist () {
+        // one-time safety net: the FIRST write after an app update backs up
+        // the database exactly as the previous version left it on disk -
+        // before this write lands. meta.savedByVersion records who wrote
+        // last; dbs from before this field get a backup on their next write.
+        const v = ctx.version || '';
+        if (ctx.db.data.meta.savedByVersion !== v) {
+            backupDb(ctx.dbPath, `pre-update-${v || 'dev'}`);
+            ctx.db.data.meta.savedByVersion = v;
+        }
         ctx.db.data.meta.rev = E.num(ctx.db.data.meta.rev) + 1;
         await ctx.db.write(); // lowdb/steno writes temp-file-then-rename (atomic)
     }
@@ -91,10 +100,15 @@ export function createCore (ctx) {
             E.applyAutoValues(month);
 
             if (E.num(expectedRev) === E.num(ctx.db.data.meta.rev)) {
+                // enforce the envelope balance invariant against the stored
+                // previous month (heals drift from live-edit deltas the UI
+                // lost); reported back so the client can adopt the numbers
+                const prev = ctx.db.data.months[E.prevKey(key)];
+                const healed = prev ? E.reconcileAvail(prev, month, ctx.db.data.settings) : [];
                 ctx.db.data.months[key] = month;
                 ctx.db.data.savingsHistory[key] = E.num(month.startingSavings);
                 await persist();
-                return { rev: ctx.db.data.meta.rev };
+                return { rev: ctx.db.data.meta.rev, healed };
             }
 
             const theirs = ctx.db.data.months[key];
@@ -106,6 +120,8 @@ export function createCore (ctx) {
             const { month: merged, conflicts } = E.mergeMonth(base, month, theirs);
             const staged = E.clone(ctx.db.data);
             staged.months[key] = E.applyAutoValues(merged);
+            const prevOfMerged = staged.months[E.prevKey(key)];
+            if (prevOfMerged) E.reconcileAvail(prevOfMerged, staged.months[key], staged.settings);
             const { db: recomputed } = E.recomputeForward(staged, key);
             ctx.db.data = recomputed;
             ctx.db.data.savingsHistory[key] = E.num(ctx.db.data.months[key].startingSavings);
@@ -121,9 +137,16 @@ export function createCore (ctx) {
             backupDb(ctx.dbPath, 'pre-recompute');
             const staged = E.clone(ctx.db.data);
             staged.months[key] = E.applyAutoValues(month);
+            // the edited month's own balances re-chain from ITS predecessor
+            // before everything after it recomputes
+            const prev = staged.months[E.prevKey(key)];
+            const healed = prev ? E.reconcileAvail(prev, staged.months[key], staged.settings) : [];
             const { db: recomputed, changes } = E.recomputeForward(staged, key);
             ctx.db.data = recomputed;
             await persist();
+            if (healed.length) {
+                changes.unshift({ key, label: E.keyLabel(key), startingSavings: null, envelopes: healed });
+            }
             return { ...snapshot(), changes };
         },
 
@@ -142,12 +165,20 @@ export function createCore (ctx) {
             // that never arrived
             const carried = E.carryOverExtract(month, carryOver);
             E.applyAutoValues(month);
+            // re-chain the closing month itself: a carried-over income row
+            // retroactively never funded this month's auto envelopes, and
+            // any live-delta drift must not leak into the new month's base
+            const prevOfClosing = ctx.db.data.months[E.prevKey(key)];
+            if (prevOfClosing) E.reconcileAvail(prevOfClosing, month, ctx.db.data.settings);
             month.status = 'closed';
             month.closingSavings = E.savings(month);
             ctx.db.data.months[key] = month;
             ctx.db.data.savingsHistory[key] = E.num(month.startingSavings);
             const next = E.rollover(month, ctx.db.data.settings);
             E.carryOverRestore(next, carried);
+            // restored rows are part of the new month's auto-rate sources -
+            // re-chain its balances now that they are in place
+            E.reconcileAvail(month, next, ctx.db.data.settings);
             ctx.db.data.months[nk] = next;
             ctx.db.data.savingsHistory[nk] = E.num(next.startingSavings);
             await persist();
